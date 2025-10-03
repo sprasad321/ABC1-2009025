@@ -1,0 +1,160 @@
+trigger:
+- main
+
+pool:
+  vmImage: 'ubuntu-latest'
+
+variables:
+  resourceGroupName: 'rg-terraform-automation'
+  location: 'East US'
+  vmName: 'terraform-vm'
+
+stages:
+- stage: CreateVM
+  displayName: 'Create Linux VM'
+  jobs:
+  - job: DeployVM
+    displayName: 'Deploy VM with Public IP'
+    steps:
+    - task: AzureCLI@2
+      displayName: 'Create VM'
+      inputs:
+        azureSubscription: 'Azure-ServiceConnection'
+        scriptType: 'bash'
+        scriptLocation: 'inlineScript'
+        inlineScript: |
+          az group create --name $(resourceGroupName) --location "$(location)"
+          az vm create \
+            --resource-group $(resourceGroupName) \
+            --name $(vmName) \
+            --image Ubuntu2204 \
+            --admin-username azureuser \
+            --ssh-key-values "$(sshPublicKey)" \
+            --public-ip-sku Standard \
+            --size Standard_B2s
+          
+          VM_IP=$(az vm show -d -g $(resourceGroupName) -n $(vmName) --query publicIps -o tsv)
+          echo "##vso[task.setvariable variable=vmPublicIP;isOutput=true]$VM_IP"
+      name: 'createVM'
+
+- stage: ConfigureVM
+  displayName: 'Configure VM with Ansible'
+  dependsOn: CreateVM
+  variables:
+    vmPublicIP: $[ stageDependencies.CreateVM.DeployVM.outputs['createVM.vmPublicIP'] ]
+  jobs:
+  - job: RunAnsible
+    displayName: 'Install Terraform & Git, Execute Scripts'
+    steps:
+    - task: Bash@3
+      displayName: 'Setup SSH and Run Ansible'
+      inputs:
+        targetType: 'inline'
+        script: |
+          # Install Ansible
+          sudo apt update && sudo apt install -y ansible
+          
+          # Setup SSH key
+          echo "$(sshPrivateKey)" > /tmp/ssh_key
+          chmod 600 /tmp/ssh_key
+          
+          # Create inventory
+          cat > inventory.ini << EOF
+          [terraform_hosts]
+          $(vmPublicIP) ansible_user=azureuser ansible_ssh_private_key_file=/tmp/ssh_key
+          EOF
+          
+          # Create playbook
+          cat > playbook.yml << 'EOF'
+          ---
+          - hosts: terraform_hosts
+            become: yes
+            vars:
+              git_repo: "$(gitRepoUrl)"
+              work_dir: "/tmp/terraform-work"
+            tasks:
+              - name: Wait for connection
+                wait_for_connection:
+                  timeout: 300
+
+              - name: Install packages
+                apt:
+                  name: [wget, unzip, git, curl]
+                  update_cache: yes
+
+              - name: Install Terraform
+                unarchive:
+                  src: "https://releases.hashicorp.com/terraform/1.6.0/terraform_1.6.0_linux_amd64.zip"
+                  dest: "/usr/local/bin"
+                  remote_src: yes
+                  mode: '0755'
+
+              - name: Verify installations
+                shell: |
+                  terraform version
+                  git --version
+
+              - name: Create work directory
+                file:
+                  path: "{{ work_dir }}"
+                  state: directory
+
+              - name: Clone repository
+                git:
+                  repo: "{{ git_repo }}"
+                  dest: "{{ work_dir }}/terraform-scripts"
+
+              - name: Execute Terraform
+                shell: |
+                  cd {{ work_dir }}/terraform-scripts
+                  terraform init
+                  terraform plan -out=tfplan
+                  terraform apply -auto-approve tfplan
+                  terraform output -json > /tmp/terraform-output.json
+                register: terraform_result
+
+              - name: Fetch output
+                fetch:
+                  src: /tmp/terraform-output.json
+                  dest: ./terraform-output.json
+                  flat: yes
+
+              - name: Cleanup Terraform
+                shell: |
+                  cd {{ work_dir }}/terraform-scripts
+                  terraform destroy -auto-approve
+                ignore_errors: yes
+
+              - name: Remove files
+                file:
+                  path: "{{ work_dir }}"
+                  state: absent
+          EOF
+          
+          # Run playbook
+          ansible-playbook -i inventory.ini playbook.yml \
+            --ssh-extra-args="-o StrictHostKeyChecking=no"
+
+    - task: PublishBuildArtifacts@1
+      displayName: 'Publish Terraform Output'
+      inputs:
+        pathToPublish: 'terraform-output.json'
+        artifactName: 'terraform-results'
+      condition: succeededOrFailed()
+
+- stage: Cleanup
+  displayName: 'Cleanup Resources'
+  dependsOn: [CreateVM, ConfigureVM]
+  condition: always()
+  jobs:
+  - job: DeleteResources
+    displayName: 'Delete Azure Resources'
+    steps:
+    - task: AzureCLI@2
+      displayName: 'Delete Resource Group'
+      inputs:
+        azureSubscription: 'Azure-ServiceConnection'
+        scriptType: 'bash'
+        scriptLocation: 'inlineScript'
+        inlineScript: |
+          az group delete --name $(resourceGroupName) --yes --no-wait

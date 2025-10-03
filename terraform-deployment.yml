@@ -1,0 +1,104 @@
+
+---
+- name: Install Terraform, Git and Execute TF Scripts
+  hosts: azure_vm
+  become: yes
+  vars:
+    terraform_version: "1.6.6"
+    git_repo_url: "https://github.com/your-org/terraform-scripts.git"
+    work_dir: "/tmp/terraform-work"
+    
+  tasks:
+    # 3.a Install Terraform and Git
+    - name: Update package cache
+      apt:
+        update_cache: yes
+      when: ansible_os_family == "Debian"
+
+    - name: Install Git
+      package:
+        name: git
+        state: present
+
+    - name: Install unzip and wget
+      package:
+        name: 
+          - unzip
+          - wget
+        state: present
+
+    - name: Download Terraform
+      get_url:
+        url: "https://releases.hashicorp.com/terraform/{{ terraform_version }}/terraform_{{ terraform_version }}_linux_amd64.zip"
+        dest: "/tmp/terraform.zip"
+
+    - name: Unzip Terraform
+      unarchive:
+        src: "/tmp/terraform.zip"
+        dest: "/usr/local/bin"
+        remote_src: yes
+        mode: '0755'
+
+    - name: Verify Terraform installation
+      command: terraform version
+      register: terraform_version_output
+
+    - name: Display Terraform version
+      debug:
+        msg: "{{ terraform_version_output.stdout }}"
+
+    # 3.b Clone Git repo
+    - name: Create work directory
+      file:
+        path: "{{ work_dir }}"
+        state: directory
+        mode: '0755'
+
+    - name: Clone Terraform repository
+      git:
+        repo: "{{ git_repo_url }}"
+        dest: "{{ work_dir }}/terraform-repo"
+        force: yes
+
+    # 3.c Execute TF script
+    - name: Initialize Terraform
+      command: terraform init
+      args:
+        chdir: "{{ work_dir }}/terraform-repo"
+      register: tf_init_output
+
+    - name: Plan Terraform
+      command: terraform plan
+      args:
+        chdir: "{{ work_dir }}/terraform-repo"
+      register: tf_plan_output
+
+    - name: Apply Terraform
+      command: terraform apply -auto-approve
+      args:
+        chdir: "{{ work_dir }}/terraform-repo"
+      register: tf_apply_output
+
+    - name: Capture Terraform output
+      command: terraform output -json
+      args:
+        chdir: "{{ work_dir }}/terraform-repo"
+      register: tf_output_json
+      ignore_errors: yes
+
+    - name: Display Terraform outputs
+      debug:
+        msg: 
+          - "Init Output: {{ tf_init_output.stdout }}"
+          - "Plan Output: {{ tf_plan_output.stdout }}"
+          - "Apply Output: {{ tf_apply_output.stdout }}"
+          - "TF Outputs: {{ tf_output_json.stdout }}"
+
+    - name: Save outputs to file
+      copy:
+        content: |
+          TERRAFORM EXECUTION RESULTS
+          ===========================
+          
+          INIT OUTPUT:
+          {{ tf_init
